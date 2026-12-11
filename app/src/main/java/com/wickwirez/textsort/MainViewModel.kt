@@ -20,6 +20,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var deletedCount by mutableStateOf(0)
         private set
+    var archivedCount by mutableStateOf(0)
+        private set
+    var showArchived by mutableStateOf(false)
+        private set
     var items by mutableStateOf<List<Msg>>(emptyList())
         private set
     var selected by mutableStateOf<Category?>(null)
@@ -38,8 +42,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun select(c: Category?) {
+        showArchived = false
         selected = c
         refresh()
+    }
+
+    fun showArchive() {
+        showArchived = true
+        selected = null
+        refresh()
+    }
+
+    fun archive(ids: List<Long>, archived: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.archiveMessages(ids, archived)
+            loadNow()
+        }
     }
 
     fun search(q: String) {
@@ -93,10 +111,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val cat = if (q.isBlank()) selected else null
         val newCounts = db.counts()
         val newDeleted = db.deletedCount()
-        val list = db.messages(cat, q)
+        val newArchived = db.archivedCount()
+        // Search looks through everything, archived included.
+        val mode = if (q.isNotBlank()) 2 else if (showArchived) 1 else 0
+        val list = db.messages(cat, q, mode)
         withContext(Dispatchers.Main) {
             counts = newCounts
             deletedCount = newDeleted
+            archivedCount = newArchived
             items = list
         }
     }

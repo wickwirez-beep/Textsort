@@ -8,7 +8,16 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -174,43 +183,65 @@ fun MainScreen(vm: MainViewModel) {
         ) {
             item {
                 FilterChip(
-                    selected = vm.selected == null,
+                    selected = vm.selected == null && !vm.showArchived,
                     onClick = { vm.select(null) },
                     label = { Text("All " + vm.counts.values.sum()) }
                 )
             }
             items(Category.entries.filter { (vm.counts[it] ?: 0) > 0 || vm.selected == it }) { c ->
                 FilterChip(
-                    selected = vm.selected == c,
+                    selected = !vm.showArchived && vm.selected == c,
                     onClick = { vm.select(c) },
                     label = { Text(c.label + " " + (vm.counts[c] ?: 0)) }
                 )
+            }
+            if (vm.archivedCount > 0 || vm.showArchived) {
+                item {
+                    FilterChip(
+                        selected = vm.showArchived,
+                        onClick = { vm.showArchive() },
+                        label = { Text("Archived " + vm.archivedCount) }
+                    )
+                }
             }
         }
 
         if (vm.items.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    if (vm.busy) "Sorting your messages…" else "No messages here yet",
+                    if (vm.busy) "Sorting your messages…" else if (vm.showArchived) "Nothing archived" else "No messages here yet",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(vm.items, key = { it.id }) { m ->
-                    MessageRow(
-                        m = m,
-                        selecting = selecting,
-                        selected = selection.contains(m.id),
-                        onTap = {
-                            if (selecting) {
-                                selection = if (selection.contains(m.id)) selection - m.id else selection + m.id
-                            } else {
-                                detail = m
-                            }
+                    SwipeRow(
+                        enabled = !selecting,
+                        archiveLabel = if (m.archived) "Unarchive" else "Archive",
+                        onSwipeRight = {
+                            vm.delete(listOf(m.id))
+                            Toast.makeText(ctx, "Deleted. Tap Restore at the top to undo.", Toast.LENGTH_SHORT).show()
                         },
-                        onLong = { selection = selection + m.id }
-                    )
+                        onSwipeLeft = {
+                            vm.archive(listOf(m.id), !m.archived)
+                            Toast.makeText(ctx, if (m.archived) "Moved back" else "Archived", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        MessageRow(
+                            m = m,
+                            selecting = selecting,
+                            selected = selection.contains(m.id),
+                            onTap = {
+                                if (selecting) {
+                                    selection = if (selection.contains(m.id)) selection - m.id else selection + m.id
+                                } else {
+                                    detail = m
+                                }
+                            },
+                            onLong = { selection = selection + m.id }
+                        )
+                    }
                 }
             }
         }
@@ -268,6 +299,72 @@ fun MainScreen(vm: MainViewModel) {
             },
             dismissButton = { TextButton(onClick = { deleteIds = null }) { Text("Cancel") } }
         )
+    }
+}
+
+/** Swipe right to delete (red), swipe left to archive (blue). Past 35% of the width it commits. */
+@Composable
+fun SwipeRow(
+    enabled: Boolean,
+    archiveLabel: String,
+    onSwipeRight: () -> Unit,
+    onSwipeLeft: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val offset = remember { Animatable(0f) }
+    var widthPx by remember { mutableStateOf(1f) }
+    val rightNow by rememberUpdatedState(onSwipeRight)
+    val leftNow by rememberUpdatedState(onSwipeLeft)
+
+    Box(Modifier.fillMaxWidth().onSizeChanged { widthPx = it.width.toFloat() }) {
+        val x = offset.value
+        if (x != 0f) {
+            Box(
+                Modifier.matchParentSize()
+                    .background(if (x > 0f) Color(0xFFC62828) else Color(0xFF1565C0))
+                    .padding(horizontal = 24.dp),
+                contentAlignment = if (x > 0f) Alignment.CenterStart else Alignment.CenterEnd
+            ) {
+                Text(
+                    if (x > 0f) "Delete" else archiveLabel,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Box(
+            Modifier
+                .offset { IntOffset(offset.value.roundToInt(), 0) }
+                .background(MaterialTheme.colorScheme.background)
+                .pointerInput(enabled) {
+                    if (enabled) {
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                val end = offset.value
+                                val limit = widthPx * 0.35f
+                                scope.launch {
+                                    if (end > limit) {
+                                        offset.animateTo(widthPx, tween(140))
+                                        rightNow()
+                                    } else if (end < -limit) {
+                                        offset.animateTo(-widthPx, tween(140))
+                                        leftNow()
+                                    } else {
+                                        offset.animateTo(0f, tween(140))
+                                    }
+                                }
+                            },
+                            onDragCancel = { scope.launch { offset.animateTo(0f, tween(140)) } }
+                        ) { change, dragAmount ->
+                            change.consume()
+                            scope.launch { offset.snapTo(offset.value + dragAmount) }
+                        }
+                    }
+                }
+        ) {
+            content()
+        }
     }
 }
 

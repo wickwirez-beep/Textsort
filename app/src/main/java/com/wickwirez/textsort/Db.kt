@@ -12,11 +12,12 @@ data class Msg(
     val body: String,
     val date: Long,
     val category: Category,
-    val manual: Boolean
+    val manual: Boolean,
+    val archived: Boolean
 )
 
 class Db private constructor(ctx: Context) :
-    SQLiteOpenHelper(ctx.applicationContext, "textsort.db", null, 2) {
+    SQLiteOpenHelper(ctx.applicationContext, "textsort.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -29,7 +30,8 @@ class Db private constructor(ctx: Context) :
                 "date INTEGER NOT NULL, " +
                 "category TEXT NOT NULL, " +
                 "manual INTEGER NOT NULL DEFAULT 0, " +
-                "deleted INTEGER NOT NULL DEFAULT 0)"
+                "deleted INTEGER NOT NULL DEFAULT 0, " +
+                "archived INTEGER NOT NULL DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX idx_messages_cat_date ON messages(category, date DESC)")
         db.execSQL("CREATE INDEX idx_messages_skey ON messages(skey)")
@@ -39,6 +41,9 @@ class Db private constructor(ctx: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -51,7 +56,7 @@ class Db private constructor(ctx: Context) :
     fun counts(): Map<Category, Int> {
         val out = HashMap<Category, Int>()
         readableDatabase.rawQuery(
-            "SELECT category, COUNT(*) FROM messages WHERE deleted = 0 GROUP BY category", null
+            "SELECT category, COUNT(*) FROM messages WHERE deleted = 0 AND archived = 0 GROUP BY category", null
         ).use { c ->
             while (c.moveToNext()) {
                 val cat = Category.fromId(c.getString(0))
@@ -60,6 +65,11 @@ class Db private constructor(ctx: Context) :
         }
         return out
     }
+
+    fun archivedCount(): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM messages WHERE deleted = 0 AND archived = 1", null
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
     fun deletedCount(): Int =
         readableDatabase.rawQuery("SELECT COUNT(*) FROM messages WHERE deleted = 1", null).use { c ->
@@ -74,10 +84,13 @@ class Db private constructor(ctx: Context) :
         return out
     }
 
-    fun messages(category: Category?, query: String, limit: Int = 2000): List<Msg> {
+    /** archiveMode: 0 = not archived, 1 = archived only, 2 = both (used by search). */
+    fun messages(category: Category?, query: String, archiveMode: Int, limit: Int = 2000): List<Msg> {
         val where = ArrayList<String>()
         val args = ArrayList<String>()
         where.add("deleted = 0")
+        if (archiveMode == 0) where.add("archived = 0")
+        if (archiveMode == 1) where.add("archived = 1")
         if (category != null) {
             where.add("category = ?")
             args.add(category.name)
@@ -90,7 +103,7 @@ class Db private constructor(ctx: Context) :
             args.add(like)
             args.add(like)
         }
-        val sql = "SELECT id, address, name, body, date, category, manual FROM messages" +
+        val sql = "SELECT id, address, name, body, date, category, manual, archived FROM messages" +
             " WHERE " + where.joinToString(" AND ") +
             " ORDER BY date DESC LIMIT " + limit
 
@@ -105,7 +118,8 @@ class Db private constructor(ctx: Context) :
                         body = c.getString(3),
                         date = c.getLong(4),
                         category = Category.fromId(c.getString(5)),
-                        manual = c.getInt(6) == 1
+                        manual = c.getInt(6) == 1,
+                        archived = c.getInt(7) == 1
                     )
                 )
             }
@@ -158,6 +172,24 @@ class Db private constructor(ctx: Context) :
                 val marks = chunk.joinToString(",") { "?" }
                 val cv = ContentValues()
                 cv.put("deleted", 1)
+                db.update("messages", cv, "id IN (" + marks + ")", chunk.map { it.toString() }.toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Archived messages leave the category lists and live under the Archived chip. */
+    fun archiveMessages(ids: List<Long>, archived: Boolean) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (chunk in ids.chunked(500)) {
+                val marks = chunk.joinToString(",") { "?" }
+                val cv = ContentValues()
+                cv.put("archived", if (archived) 1 else 0)
                 db.update("messages", cv, "id IN (" + marks + ")", chunk.map { it.toString() }.toTypedArray())
             }
             db.setTransactionSuccessful()
