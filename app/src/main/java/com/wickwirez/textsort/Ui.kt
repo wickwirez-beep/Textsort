@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Telephony
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -85,10 +86,16 @@ fun TextSortTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun Root(vm: MainViewModel, onAsk: () -> Unit, onSettings: () -> Unit) {
+fun Root(
+    vm: MainViewModel,
+    onAsk: () -> Unit,
+    onSettings: () -> Unit,
+    onPurge: () -> Unit,
+    onSwitchBack: () -> Unit
+) {
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.systemBarsPadding().imePadding()) {
-            if (vm.granted) MainScreen(vm) else PermissionScreen(onAsk, onSettings)
+            if (vm.granted) MainScreen(vm, onPurge, onSwitchBack) else PermissionScreen(onAsk, onSettings)
         }
     }
 }
@@ -117,12 +124,13 @@ fun PermissionScreen(onAsk: () -> Unit, onSettings: () -> Unit) {
 }
 
 @Composable
-fun MainScreen(vm: MainViewModel) {
+fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit) {
     val ctx = LocalContext.current
     var selection by remember { mutableStateOf(setOf<Long>()) }
     var detail by remember { mutableStateOf<Msg?>(null) }
     var moveIds by remember { mutableStateOf<List<Long>?>(null) }
     var deleteIds by remember { mutableStateOf<List<Long>?>(null) }
+    var confirmPurge by remember { mutableStateOf(false) }
     val selecting = selection.isNotEmpty()
 
     BackHandler(enabled = selecting) { selection = emptySet() }
@@ -154,11 +162,6 @@ fun MainScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier.weight(1f)
                 )
-                if (vm.deletedCount > 0) {
-                    TextButton(onClick = { vm.restoreDeleted() }) {
-                        Text("Restore " + vm.deletedCount)
-                    }
-                }
                 TextButton(onClick = { vm.sync(resort = true) }) { Text("Re-sort") }
             }
         }
@@ -167,6 +170,25 @@ fun MainScreen(vm: MainViewModel) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
         } else {
             Spacer(Modifier.height(4.dp))
+        }
+
+        if (!selecting && vm.deletedCount > 0) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    vm.deletedCount.toString() + " deleted in TextSort. They are still in your Messages app until you remove them there.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row {
+                    TextButton(onClick = { vm.restoreDeleted() }) { Text("Restore") }
+                    TextButton(onClick = { confirmPurge = true }) { Text("Delete from Messages") }
+                }
+            }
         }
 
         OutlinedTextField(
@@ -221,7 +243,7 @@ fun MainScreen(vm: MainViewModel) {
                         archiveLabel = if (m.archived) "Unarchive" else "Archive",
                         onSwipeRight = {
                             vm.delete(listOf(m.id))
-                            Toast.makeText(ctx, "Deleted. Tap Restore at the top to undo.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "Deleted here. Use Delete from Messages to finish.", Toast.LENGTH_SHORT).show()
                         },
                         onSwipeLeft = {
                             vm.archive(listOf(m.id), !m.archived)
@@ -286,8 +308,8 @@ fun MainScreen(vm: MainViewModel) {
             },
             text = {
                 Text(
-                    "They are removed from TextSort only and stay in your Messages app. " +
-                        "Tap Restore at the top to bring them back."
+                    "They disappear from TextSort now. To remove them from your Messages app too, " +
+                        "tap Delete from Messages afterwards. Restore brings them back until then."
                 )
             },
             confirmButton = {
@@ -298,6 +320,52 @@ fun MainScreen(vm: MainViewModel) {
                 }) { Text("Delete") }
             },
             dismissButton = { TextButton(onClick = { deleteIds = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (confirmPurge) {
+        AlertDialog(
+            onDismissRequest = { confirmPurge = false },
+            title = { Text("Delete from Messages?") },
+            text = {
+                Text(
+                    "Android only lets the default texting app delete texts, so TextSort will ask to " +
+                        "become the default for a moment, remove the " + vm.deletedCount +
+                        " deleted text(s) from Messages, then ask you to switch back. " +
+                        "New texts that arrive in between are saved. Picture messages are not received during that moment."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmPurge = false
+                    onPurge()
+                }) { Text("Continue") }
+            },
+            dismissButton = { TextButton(onClick = { confirmPurge = false }) { Text("Cancel") } }
+        )
+    }
+
+    val pr = vm.purgeResult
+    if (pr != null) {
+        AlertDialog(
+            onDismissRequest = { vm.clearPurgeResult() },
+            title = { Text(if (pr < 0) "Could not delete" else "Deleted from Messages") },
+            text = {
+                Text(
+                    if (pr < 0) {
+                        "Android did not let TextSort act as the default texting app, so nothing was removed from Messages."
+                    } else {
+                        pr.toString() + " text(s) removed from Messages. Switch back now so your Messages app receives texts again."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.clearPurgeResult()
+                    onSwitchBack()
+                }) { Text("Switch back") }
+            },
+            dismissButton = { TextButton(onClick = { vm.clearPurgeResult() }) { Text("Later") } }
         )
     }
 }
@@ -521,7 +589,10 @@ fun copyCode(ctx: Context, code: String) {
 /** Opens this sender's thread in your messaging app, where texts can be truly deleted. */
 fun openThread(ctx: Context, address: String) {
     try {
-        ctx.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(address))))
+        val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(address)))
+        val def = Telephony.Sms.getDefaultSmsPackage(ctx)
+        if (def != null && def != ctx.packageName) i.setPackage(def)
+        ctx.startActivity(i)
     } catch (e: Exception) {
         Toast.makeText(ctx, "No messaging app found", Toast.LENGTH_SHORT).show()
     }

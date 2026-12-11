@@ -44,19 +44,49 @@ object SmsSync {
         synchronized(lock) { reclassify(app) }
     }
 
+    /**
+     * Removes everything deleted in TextSort from the phone's SMS database.
+     * Only works while TextSort is the default texting app. Returns how many were removed, or -1 if not allowed.
+     */
+    fun purgeDeleted(ctx: Context): Int {
+        val app = ctx.applicationContext
+        return synchronized(lock) {
+            val helper = Db.get(app)
+            val ids = helper.pendingDeletedIds()
+            val done = ArrayList<Long>()
+            var removed = 0
+            var denied = false
+            for (id in ids) {
+                try {
+                    val n = app.contentResolver.delete(
+                        Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()), null, null
+                    )
+                    if (n > 0) removed++
+                    done.add(id)
+                } catch (e: SecurityException) {
+                    denied = true
+                    break
+                }
+            }
+            helper.removeRows(done)
+            if (denied && done.isEmpty()) -1 else removed
+        }
+    }
+
     private fun importNew(app: Context): Int {
         val helper = Db.get(app)
         val db = helper.writableDatabase
         val rules = helper.rules()
         val names = HashMap<String, String>()
         val lastId = helper.maxId()
+        val lastDate = helper.maxDate()
         var added = 0
 
         val cursor = app.contentResolver.query(
             Telephony.Sms.Inbox.CONTENT_URI,
             arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
-            Telephony.Sms._ID + " > ?",
-            arrayOf(lastId.toString()),
+            Telephony.Sms._ID + " > ? OR " + Telephony.Sms.DATE + " > ?",
+            arrayOf(lastId.toString(), lastDate.toString()),
             Telephony.Sms._ID + " ASC"
         ) ?: return 0
 
@@ -84,7 +114,7 @@ object SmsSync {
                     cv.put("date", c.getLong(iDate))
                     cv.put("category", cat.name)
                     cv.put("manual", 0)
-                    if (db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L) {
+                    if (db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L) {
                         added++
                     }
                 }

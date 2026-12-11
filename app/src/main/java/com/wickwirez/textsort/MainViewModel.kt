@@ -24,6 +24,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var showArchived by mutableStateOf(false)
         private set
+    var purgeResult by mutableStateOf<Int?>(null)
+        private set
     var items by mutableStateOf<List<Msg>>(emptyList())
         private set
     var selected by mutableStateOf<Category?>(null)
@@ -96,6 +98,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             db.deleteMessages(ids)
             loadNow()
         }
+    }
+
+    /** Removes deleted texts from the phone's Messages. TextSort must already be the default texting app. */
+    fun purge() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val n = SmsSync.purgeDeleted(app)
+            loadNow()
+            withContext(Dispatchers.Main) { purgeResult = n }
+        }
+    }
+
+    fun clearPurgeResult() {
+        purgeResult = null
     }
 
     fun restoreDeleted() {

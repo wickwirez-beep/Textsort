@@ -53,6 +53,37 @@ class Db private constructor(ctx: Context) :
             if (c.moveToFirst()) c.getLong(0) else 0L
         }
 
+    /** Newest message date we have; used to catch new texts even if Android reuses an old _id. */
+    fun maxDate(): Long =
+        readableDatabase.rawQuery("SELECT COALESCE(MAX(date), 0) FROM messages", null).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+
+    /** Messages deleted in TextSort that still exist in the phone's Messages app. */
+    fun pendingDeletedIds(): List<Long> {
+        val out = ArrayList<Long>()
+        readableDatabase.rawQuery("SELECT id FROM messages WHERE deleted = 1", null).use { c ->
+            while (c.moveToNext()) out.add(c.getLong(0))
+        }
+        return out
+    }
+
+    /** Forgets messages for good (after they were removed from the phone's SMS database). */
+    fun removeRows(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (chunk in ids.chunked(500)) {
+                val marks = chunk.joinToString(",") { "?" }
+                db.delete("messages", "id IN (" + marks + ")", chunk.map { it.toString() }.toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun counts(): Map<Category, Int> {
         val out = HashMap<Category, Int>()
         readableDatabase.rawQuery(
