@@ -1,7 +1,14 @@
 package com.wickwirez.textsort
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,8 +29,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -40,10 +50,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -95,19 +109,49 @@ fun PermissionScreen(onAsk: () -> Unit, onSettings: () -> Unit) {
 
 @Composable
 fun MainScreen(vm: MainViewModel) {
-    var editing by remember { mutableStateOf<Msg?>(null) }
+    val ctx = LocalContext.current
+    var selection by remember { mutableStateOf(setOf<Long>()) }
+    var detail by remember { mutableStateOf<Msg?>(null) }
+    var moveIds by remember { mutableStateOf<List<Long>?>(null) }
+    var deleteIds by remember { mutableStateOf<List<Long>?>(null) }
+    val selecting = selection.isNotEmpty()
+
+    BackHandler(enabled = selecting) { selection = emptySet() }
 
     Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "TextSort",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.weight(1f)
-            )
-            TextButton(onClick = { vm.sync(resort = true) }) { Text("Re-sort") }
+        if (selecting) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { selection = emptySet() }) { Text("Cancel") }
+                Text(
+                    selection.size.toString() + " selected",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { selection = vm.items.map { it.id }.toSet() }) { Text("All") }
+                TextButton(onClick = { moveIds = selection.toList() }) { Text("Move") }
+                TextButton(onClick = { deleteIds = selection.toList() }) { Text("Delete") }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "TextSort",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+                if (vm.deletedCount > 0) {
+                    TextButton(onClick = { vm.restoreDeleted() }) {
+                        Text("Restore " + vm.deletedCount)
+                    }
+                }
+                TextButton(onClick = { vm.sync(resort = true) }) { Text("Re-sort") }
+            }
         }
 
         if (vm.busy) {
@@ -154,36 +198,110 @@ fun MainScreen(vm: MainViewModel) {
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(vm.items, key = { it.id }) { m ->
-                    MessageRow(m) { editing = m }
+                    MessageRow(
+                        m = m,
+                        selecting = selecting,
+                        selected = selection.contains(m.id),
+                        onTap = {
+                            if (selecting) {
+                                selection = if (selection.contains(m.id)) selection - m.id else selection + m.id
+                            } else {
+                                detail = m
+                            }
+                        },
+                        onLong = { selection = selection + m.id }
+                    )
                 }
             }
         }
     }
 
-    val current = editing
-    if (current != null) {
-        CategoryDialog(
-            m = current,
-            onDismiss = { editing = null },
+    val d = detail
+    if (d != null) {
+        DetailDialog(
+            m = d,
+            onDismiss = { detail = null },
+            onMove = {
+                detail = null
+                moveIds = listOf(d.id)
+            },
+            onDelete = {
+                detail = null
+                deleteIds = listOf(d.id)
+            },
+            onOpen = { openThread(ctx, d.address) }
+        )
+    }
+
+    val mv = moveIds
+    if (mv != null) {
+        MovePicker(
+            count = mv.size,
+            onDismiss = { moveIds = null },
             onPick = { cat, sender ->
-                vm.recategorize(current, cat, sender)
-                editing = null
+                vm.move(mv, cat, sender)
+                moveIds = null
+                selection = emptySet()
             }
+        )
+    }
+
+    val del = deleteIds
+    if (del != null) {
+        AlertDialog(
+            onDismissRequest = { deleteIds = null },
+            title = {
+                Text(if (del.size == 1) "Delete this message?" else "Delete " + del.size + " messages?")
+            },
+            text = {
+                Text(
+                    "They are removed from TextSort only and stay in your Messages app. " +
+                        "Tap Restore at the top to bring them back."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.delete(del)
+                    deleteIds = null
+                    selection = emptySet()
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleteIds = null }) { Text("Cancel") } }
         )
     }
 }
 
 @Composable
-fun MessageRow(m: Msg, onClick: () -> Unit) {
+fun MessageRow(
+    m: Msg,
+    selecting: Boolean,
+    selected: Boolean,
+    onTap: () -> Unit,
+    onLong: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val tapNow by rememberUpdatedState(onTap)
+    val longNow by rememberUpdatedState(onLong)
+    val code = if (m.category == Category.CODES) extractCode(m.body) else null
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick)
+        Modifier.fillMaxWidth()
+            .background(bg)
+            .pointerInput(m.id) {
+                detectTapGestures(onTap = { tapNow() }, onLongPress = { longNow() })
+            }
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.Top
     ) {
-        Box(
-            Modifier.padding(top = 6.dp).size(10.dp)
-                .background(Color(m.category.color), CircleShape)
-        )
+        if (selecting) {
+            Checkbox(checked = selected, onCheckedChange = null)
+        } else {
+            Box(
+                Modifier.padding(top = 6.dp).size(10.dp)
+                    .background(Color(m.category.color), CircleShape)
+            )
+        }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -203,6 +321,13 @@ fun MessageRow(m: Msg, onClick: () -> Unit) {
                 style = MaterialTheme.typography.labelSmall,
                 color = Color(m.category.color)
             )
+            if (code != null && !selecting) {
+                Spacer(Modifier.height(4.dp))
+                AssistChip(
+                    onClick = { copyCode(ctx, code) },
+                    label = { Text("Copy " + code) }
+                )
+            }
         }
         Spacer(Modifier.width(8.dp))
         Text(formatDate(m.date), style = MaterialTheme.typography.labelSmall)
@@ -210,8 +335,15 @@ fun MessageRow(m: Msg, onClick: () -> Unit) {
 }
 
 @Composable
-fun CategoryDialog(m: Msg, onDismiss: () -> Unit, onPick: (Category, Boolean) -> Unit) {
-    var applyAll by remember { mutableStateOf(true) }
+fun DetailDialog(
+    m: Msg,
+    onDismiss: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    onOpen: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val code = if (m.category == Category.CODES) extractCode(m.body) else null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -219,34 +351,83 @@ fun CategoryDialog(m: Msg, onDismiss: () -> Unit, onPick: (Category, Boolean) ->
         title = { Text(m.name ?: m.address, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    m.category.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(m.category.color)
+                )
+                Spacer(Modifier.height(8.dp))
                 Text(m.body, style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(12.dp))
+                if (code != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { copyCode(ctx, code) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Copy code " + code)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = onMove) { Text("Move") }
+                    TextButton(onClick = onDelete) { Text("Delete") }
+                    TextButton(onClick = onOpen) { Text("Messages") }
+                }
+            }
+        }
+    )
+}
+
+@Composable
+fun MovePicker(count: Int, onDismiss: () -> Unit, onPick: (Category, Boolean) -> Unit) {
+    var applyAll by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        title = {
+            Text(if (count == 1) "Move 1 message to" else "Move " + count + " messages to")
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Category.entries.forEach { c ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(c.color).copy(alpha = 0.18f))
+                            .clickable { onPick(c, applyAll) }
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(12.dp).background(Color(c.color), CircleShape))
+                        Spacer(Modifier.width(12.dp))
+                        Text(c.label, fontWeight = FontWeight.Medium)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(
                     Modifier.fillMaxWidth().clickable { applyAll = !applyAll },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(checked = applyAll, onCheckedChange = { applyAll = it })
-                    Text("Always sort this sender here")
-                }
-                Spacer(Modifier.height(8.dp))
-                Text("Move to:", style = MaterialTheme.typography.labelLarge)
-                Category.entries.forEach { c ->
-                    Row(
-                        Modifier.fillMaxWidth().clickable { onPick(c, applyAll) }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.size(10.dp).background(Color(c.color), CircleShape))
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            c.label,
-                            fontWeight = if (c == m.category) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
+                    Text("Also sort all other and future texts from these senders here")
                 }
             }
         }
     )
+}
+
+fun copyCode(ctx: Context, code: String) {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("code", code))
+    Toast.makeText(ctx, "Copied " + code, Toast.LENGTH_SHORT).show()
+}
+
+/** Opens this sender's thread in your messaging app, where texts can be truly deleted. */
+fun openThread(ctx: Context, address: String) {
+    try {
+        ctx.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(address))))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "No messaging app found", Toast.LENGTH_SHORT).show()
+    }
 }
 
 fun formatDate(ms: Long): String {

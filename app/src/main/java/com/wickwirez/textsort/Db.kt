@@ -16,7 +16,7 @@ data class Msg(
 )
 
 class Db private constructor(ctx: Context) :
-    SQLiteOpenHelper(ctx.applicationContext, "textsort.db", null, 1) {
+    SQLiteOpenHelper(ctx.applicationContext, "textsort.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -28,16 +28,21 @@ class Db private constructor(ctx: Context) :
                 "body TEXT NOT NULL, " +
                 "date INTEGER NOT NULL, " +
                 "category TEXT NOT NULL, " +
-                "manual INTEGER NOT NULL DEFAULT 0)"
+                "manual INTEGER NOT NULL DEFAULT 0, " +
+                "deleted INTEGER NOT NULL DEFAULT 0)"
         )
         db.execSQL("CREATE INDEX idx_messages_cat_date ON messages(category, date DESC)")
         db.execSQL("CREATE INDEX idx_messages_skey ON messages(skey)")
         db.execSQL("CREATE TABLE sender_rules (skey TEXT PRIMARY KEY, category TEXT NOT NULL)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        }
+    }
 
-    /** Highest Android SMS provider _id already imported. */
+    /** Highest Android SMS provider _id already imported (deleted rows count, so they never come back). */
     fun maxId(): Long =
         readableDatabase.rawQuery("SELECT COALESCE(MAX(id), 0) FROM messages", null).use { c ->
             if (c.moveToFirst()) c.getLong(0) else 0L
@@ -46,7 +51,7 @@ class Db private constructor(ctx: Context) :
     fun counts(): Map<Category, Int> {
         val out = HashMap<Category, Int>()
         readableDatabase.rawQuery(
-            "SELECT category, COUNT(*) FROM messages GROUP BY category", null
+            "SELECT category, COUNT(*) FROM messages WHERE deleted = 0 GROUP BY category", null
         ).use { c ->
             while (c.moveToNext()) {
                 val cat = Category.fromId(c.getString(0))
@@ -55,6 +60,11 @@ class Db private constructor(ctx: Context) :
         }
         return out
     }
+
+    fun deletedCount(): Int =
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM messages WHERE deleted = 1", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
 
     fun rules(): Map<String, Category> {
         val out = HashMap<String, Category>()
@@ -67,6 +77,7 @@ class Db private constructor(ctx: Context) :
     fun messages(category: Category?, query: String, limit: Int = 2000): List<Msg> {
         val where = ArrayList<String>()
         val args = ArrayList<String>()
+        where.add("deleted = 0")
         if (category != null) {
             where.add("category = ?")
             args.add(category.name)
@@ -80,7 +91,7 @@ class Db private constructor(ctx: Context) :
             args.add(like)
         }
         val sql = "SELECT id, address, name, body, date, category, manual FROM messages" +
-            (if (where.isEmpty()) "" else " WHERE " + where.joinToString(" AND ")) +
+            " WHERE " + where.joinToString(" AND ") +
             " ORDER BY date DESC LIMIT " + limit
 
         val out = ArrayList<Msg>()
@@ -102,32 +113,61 @@ class Db private constructor(ctx: Context) :
         return out
     }
 
-    /** Moves one message (or every message from the same sender, and future ones) to [cat]. */
-    fun setCategory(id: Long, cat: Category, applyToSender: Boolean) {
+    /** Moves messages to [cat]; with [applyToSender] also every message from those senders, and future ones. */
+    fun moveMessages(ids: List<Long>, cat: Category, applyToSender: Boolean) {
+        if (ids.isEmpty()) return
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val skey = db.rawQuery(
-                "SELECT skey FROM messages WHERE id = ?", arrayOf(id.toString())
-            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            for (chunk in ids.chunked(500)) {
+                val marks = chunk.joinToString(",") { "?" }
+                val args = chunk.map { it.toString() }.toTypedArray()
 
-            val cv = ContentValues()
-            cv.put("category", cat.name)
-            cv.put("manual", 1)
+                val skeys = ArrayList<String>()
+                if (applyToSender) {
+                    db.rawQuery("SELECT DISTINCT skey FROM messages WHERE id IN (" + marks + ")", args)
+                        .use { c -> while (c.moveToNext()) skeys.add(c.getString(0)) }
+                }
 
-            if (applyToSender && skey != null) {
-                db.update("messages", cv, "skey = ?", arrayOf(skey))
-                val rule = ContentValues()
-                rule.put("skey", skey)
-                rule.put("category", cat.name)
-                db.insertWithOnConflict("sender_rules", null, rule, SQLiteDatabase.CONFLICT_REPLACE)
-            } else {
-                db.update("messages", cv, "id = ?", arrayOf(id.toString()))
+                val cv = ContentValues()
+                cv.put("category", cat.name)
+                cv.put("manual", 1)
+                db.update("messages", cv, "id IN (" + marks + ")", args)
+
+                for (k in skeys) {
+                    db.update("messages", cv, "skey = ?", arrayOf(k))
+                    val rule = ContentValues()
+                    rule.put("skey", k)
+                    rule.put("category", cat.name)
+                    db.insertWithOnConflict("sender_rules", null, rule, SQLiteDatabase.CONFLICT_REPLACE)
+                }
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    /** Hides messages inside TextSort. They stay in the phone's Messages app. */
+    fun deleteMessages(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (chunk in ids.chunked(500)) {
+                val marks = chunk.joinToString(",") { "?" }
+                val cv = ContentValues()
+                cv.put("deleted", 1)
+                db.update("messages", cv, "id IN (" + marks + ")", chunk.map { it.toString() }.toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun restoreDeleted() {
+        writableDatabase.execSQL("UPDATE messages SET deleted = 0 WHERE deleted = 1")
     }
 
     companion object {

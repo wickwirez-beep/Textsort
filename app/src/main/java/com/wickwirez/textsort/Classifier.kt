@@ -144,3 +144,15 @@ object Classifier {
         return if (isBusinessSender(address)) Category.OTHER else Category.PERSONAL
     }
 }
+
+private val codeIsYour = Regex("\\b(\\d{4,8})\\s+is\\s+your\\b", RegexOption.IGNORE_CASE)
+private val codeNear = Regex("\\b(?:code|otp|pin|passcode|password)\\D{0,25}?(\\d{4,8})\\b", RegexOption.IGNORE_CASE)
+private val codeGoogle = Regex("\\bG-(\\d{6})\\b", RegexOption.IGNORE_CASE)
+private val codeAny = Regex("\\b(\\d{4,8})\\b")
+
+/** Pulls the verification code out of a text like "Your code is 482913", or null if none is found. */
+fun extractCode(body: String): String? =
+    codeGoogle.find(body)?.groupValues?.get(1)
+        ?: codeIsYour.find(body)?.groupValues?.get(1)
+        ?: codeNear.find(body)?.groupValues?.get(1)
+        ?: codeAny.find(body)?.groupValues?.get(1)

@@ -18,6 +18,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var counts by mutableStateOf<Map<Category, Int>>(emptyMap())
         private set
+    var deletedCount by mutableStateOf(0)
+        private set
     var items by mutableStateOf<List<Msg>>(emptyList())
         private set
     var selected by mutableStateOf<Category?>(null)
@@ -64,20 +66,37 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         refreshJob = viewModelScope.launch(Dispatchers.IO) { loadNow() }
     }
 
-    fun recategorize(msg: Msg, cat: Category, applyToSender: Boolean) {
+    fun move(ids: List<Long>, cat: Category, applyToSender: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.setCategory(msg.id, cat, applyToSender)
+            db.moveMessages(ids, cat, applyToSender)
+            loadNow()
+        }
+    }
+
+    fun delete(ids: List<Long>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteMessages(ids)
+            loadNow()
+        }
+    }
+
+    fun restoreDeleted() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.restoreDeleted()
             loadNow()
         }
     }
 
     private suspend fun loadNow() {
-        val cat = selected
         val q = query
+        // Searching looks through every category, not just the one selected.
+        val cat = if (q.isBlank()) selected else null
         val newCounts = db.counts()
+        val newDeleted = db.deletedCount()
         val list = db.messages(cat, q)
         withContext(Dispatchers.Main) {
             counts = newCounts
+            deletedCount = newDeleted
             items = list
         }
     }
