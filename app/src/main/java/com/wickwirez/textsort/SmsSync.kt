@@ -1,0 +1,148 @@
+package com.wickwirez.textsort
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
+import android.provider.ContactsContract
+import android.provider.Telephony
+import androidx.core.content.ContextCompat
+
+private class SmsRow(
+    val id: Long,
+    val address: String,
+    val body: String,
+    val name: String?,
+    val category: String
+)
+
+/** Reads the phone's SMS inbox into TextSort's own database and sorts each message. */
+object SmsSync {
+    private val lock = Any()
+
+    fun canReadSms(ctx: Context): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun canReadContacts(ctx: Context): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** Imports every inbox message newer than the last one we have. First run = all existing texts. */
+    fun syncNew(ctx: Context): Int {
+        val app = ctx.applicationContext
+        if (!canReadSms(app)) return 0
+        return synchronized(lock) { importNew(app) }
+    }
+
+    /** Re-runs the sorter on every message you have not moved by hand. */
+    fun resortAll(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!canReadSms(app)) return
+        synchronized(lock) { reclassify(app) }
+    }
+
+    private fun importNew(app: Context): Int {
+        val helper = Db.get(app)
+        val db = helper.writableDatabase
+        val rules = helper.rules()
+        val names = HashMap<String, String>()
+        val lastId = helper.maxId()
+        var added = 0
+
+        val cursor = app.contentResolver.query(
+            Telephony.Sms.Inbox.CONTENT_URI,
+            arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
+            Telephony.Sms._ID + " > ?",
+            arrayOf(lastId.toString()),
+            Telephony.Sms._ID + " ASC"
+        ) ?: return 0
+
+        cursor.use { c ->
+            val iId = c.getColumnIndexOrThrow(Telephony.Sms._ID)
+            val iAddr = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+            val iBody = c.getColumnIndexOrThrow(Telephony.Sms.BODY)
+            val iDate = c.getColumnIndexOrThrow(Telephony.Sms.DATE)
+
+            db.beginTransaction()
+            try {
+                while (c.moveToNext()) {
+                    val address = (c.getString(iAddr) ?: "").trim().ifEmpty { "Unknown" }
+                    val body = c.getString(iBody) ?: ""
+                    val key = senderKey(address)
+                    val name = names.getOrPut(key) { lookupName(app, address) ?: "" }.ifEmpty { null }
+                    val cat = rules[key] ?: Classifier.classify(address, body, name != null)
+
+                    val cv = ContentValues()
+                    cv.put("id", c.getLong(iId))
+                    cv.put("address", address)
+                    cv.put("skey", key)
+                    cv.put("name", name)
+                    cv.put("body", body)
+                    cv.put("date", c.getLong(iDate))
+                    cv.put("category", cat.name)
+                    cv.put("manual", 0)
+                    if (db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L) {
+                        added++
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+        return added
+    }
+
+    private fun reclassify(app: Context) {
+        val helper = Db.get(app)
+        val db = helper.writableDatabase
+        val rules = helper.rules()
+
+        val rows = ArrayList<SmsRow>()
+        db.rawQuery(
+            "SELECT id, address, body, name, category FROM messages WHERE manual = 0", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                rows.add(SmsRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4)))
+            }
+        }
+
+        val names = HashMap<String, String>()
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                val key = senderKey(r.address)
+                val name = names.getOrPut(key) { lookupName(app, r.address) ?: "" }.ifEmpty { null }
+                val cat = rules[key] ?: Classifier.classify(r.address, r.body, name != null)
+                if (cat.name != r.category || name != r.name) {
+                    val cv = ContentValues()
+                    cv.put("category", cat.name)
+                    cv.put("name", name)
+                    db.update("messages", cv, "id = ?", arrayOf(r.id.toString()))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Returns the contact's display name, or null if the number is not in your contacts. */
+    private fun lookupName(ctx: Context, address: String): String? {
+        if (!canReadContacts(ctx)) return null
+        if (address.isBlank() || address.any { it.isLetter() }) return null
+        return try {
+            val uri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address)
+            )
+            ctx.contentResolver.query(
+                uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
