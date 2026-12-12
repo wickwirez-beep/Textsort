@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
                     contentResolver.query(
                         uri, arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER), null, null, null
                     )?.use { c ->
-                        if (c.moveToFirst()) vm.setComposeTo(c.getString(0) ?: "")
+                        if (c.moveToFirst()) vm.updateComposeTo(c.getString(0) ?: "")
                     }
                 } catch (e: Exception) {
                     Toast.makeText(this, "Could not read that contact.", Toast.LENGTH_SHORT).show()

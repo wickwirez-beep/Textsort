@@ -165,7 +165,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setComposeTo(v: String) {
+    fun updateComposeTo(v: String) {
         composeTo = v
     }
 

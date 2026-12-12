@@ -384,7 +384,7 @@ fun ConversationScreen(vm: MainViewModel, onMakeDefault: () -> Unit, onPickConta
             if (t.isNew) {
                 OutlinedTextField(
                     value = vm.composeTo,
-                    onValueChange = { vm.setComposeTo(it) },
+                    onValueChange = { vm.updateComposeTo(it) },
                     singleLine = true,
                     placeholder = { Text("To: phone number") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
