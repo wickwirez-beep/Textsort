@@ -3,22 +3,14 @@ package com.wickwirez.textsort
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.provider.Telephony
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.offset
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntOffset
-import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,18 +22,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -57,9 +52,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,15 +64,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 @Composable
 fun TextSortTheme(content: @Composable () -> Unit) {
@@ -90,12 +92,18 @@ fun Root(
     vm: MainViewModel,
     onAsk: () -> Unit,
     onSettings: () -> Unit,
-    onPurge: () -> Unit,
-    onSwitchBack: () -> Unit
+    onMakeDefault: () -> Unit,
+    onPickContact: () -> Unit
 ) {
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.systemBarsPadding().imePadding()) {
-            if (vm.granted) MainScreen(vm, onPurge, onSwitchBack) else PermissionScreen(onAsk, onSettings)
+            if (!vm.granted) {
+                PermissionScreen(onAsk, onSettings)
+            } else if (vm.thread != null) {
+                ConversationScreen(vm, onMakeDefault, onPickContact)
+            } else {
+                MainScreen(vm, onMakeDefault)
+            }
         }
     }
 }
@@ -112,7 +120,7 @@ fun PermissionScreen(onAsk: () -> Unit, onSettings: () -> Unit) {
         Text(
             "TextSort sorts your text messages into categories like verification codes, banking, " +
                 "orders, and promotions. Everything stays on your phone.\n\n" +
-                "Allow access to your messages (to sort existing and new texts) and contacts " +
+                "Allow access to your messages (to sort, read and send texts) and contacts " +
                 "(so people you know land in Personal).",
             textAlign = TextAlign.Center
         )
@@ -123,14 +131,42 @@ fun PermissionScreen(onAsk: () -> Unit, onSettings: () -> Unit) {
     }
 }
 
+/** Shown until TextSort is the default texting app (needed to send and to delete for real). */
 @Composable
-fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit) {
+fun DefaultBanner(hidden: Int, onMakeDefault: () -> Unit, onRestore: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Text(
+            "TextSort isn't your default texting app yet. Make it the default to send, receive and delete texts here.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        if (hidden > 0) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                hidden.toString() + " deleted text(s) are hidden here and will be removed from your phone once TextSort is the default.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        Row {
+            TextButton(onClick = onMakeDefault) { Text("Make default") }
+            if (hidden > 0) {
+                TextButton(onClick = onRestore) { Text("Restore") }
+            }
+        }
+    }
+}
+
+@Composable
+fun MainScreen(vm: MainViewModel, onMakeDefault: () -> Unit) {
     val ctx = LocalContext.current
     var selection by remember { mutableStateOf(setOf<Long>()) }
-    var detail by remember { mutableStateOf<Msg?>(null) }
     var moveIds by remember { mutableStateOf<List<Long>?>(null) }
     var deleteIds by remember { mutableStateOf<List<Long>?>(null) }
-    var confirmPurge by remember { mutableStateOf(false) }
     val selecting = selection.isNotEmpty()
 
     BackHandler(enabled = selecting) { selection = emptySet() }
@@ -162,6 +198,7 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier.weight(1f)
                 )
+                TextButton(onClick = { vm.openCompose("", null) }) { Text("New") }
                 TextButton(onClick = { vm.sync(resort = true) }) { Text("Re-sort") }
             }
         }
@@ -172,23 +209,12 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
             Spacer(Modifier.height(4.dp))
         }
 
-        if (!selecting && vm.deletedCount > 0) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    vm.deletedCount.toString() + " deleted in TextSort. They are still in your Messages app until you remove them there.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Row {
-                    TextButton(onClick = { vm.restoreDeleted() }) { Text("Restore") }
-                    TextButton(onClick = { confirmPurge = true }) { Text("Delete from Messages") }
-                }
-            }
+        if (!selecting && !vm.isDefaultSms) {
+            DefaultBanner(
+                hidden = vm.deletedCount,
+                onMakeDefault = onMakeDefault,
+                onRestore = { vm.restoreDeleted() }
+            )
         }
 
         OutlinedTextField(
@@ -243,7 +269,11 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
                         archiveLabel = if (m.archived) "Unarchive" else "Archive",
                         onSwipeRight = {
                             vm.delete(listOf(m.id))
-                            Toast.makeText(ctx, "Deleted here. Use Delete from Messages to finish.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                ctx,
+                                if (vm.isDefaultSms) "Deleted" else "Hidden. Make TextSort the default texting app to delete it from the phone.",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         },
                         onSwipeLeft = {
                             vm.archive(listOf(m.id), !m.archived)
@@ -258,7 +288,7 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
                                 if (selecting) {
                                     selection = if (selection.contains(m.id)) selection - m.id else selection + m.id
                                 } else {
-                                    detail = m
+                                    vm.openThread(m.address, m.name)
                                 }
                             },
                             onLong = { selection = selection + m.id }
@@ -267,23 +297,6 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
                 }
             }
         }
-    }
-
-    val d = detail
-    if (d != null) {
-        DetailDialog(
-            m = d,
-            onDismiss = { detail = null },
-            onMove = {
-                detail = null
-                moveIds = listOf(d.id)
-            },
-            onDelete = {
-                detail = null
-                deleteIds = listOf(d.id)
-            },
-            onOpen = { openThread(ctx, d.address) }
-        )
     }
 
     val mv = moveIds
@@ -308,8 +321,12 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
             },
             text = {
                 Text(
-                    "They disappear from TextSort now. To remove them from your Messages app too, " +
-                        "tap Delete from Messages afterwards. Restore brings them back until then."
+                    if (vm.isDefaultSms) {
+                        "They will be deleted from your phone."
+                    } else {
+                        "They are hidden here now and removed from your phone once TextSort is your default " +
+                            "texting app. Restore brings them back until then."
+                    }
                 )
             },
             confirmButton = {
@@ -323,50 +340,136 @@ fun MainScreen(vm: MainViewModel, onPurge: () -> Unit, onSwitchBack: () -> Unit)
         )
     }
 
-    if (confirmPurge) {
-        AlertDialog(
-            onDismissRequest = { confirmPurge = false },
-            title = { Text("Delete from Messages?") },
-            text = {
-                Text(
-                    "Android only lets the default texting app delete texts, so TextSort will ask to " +
-                        "become the default for a moment, remove the " + vm.deletedCount +
-                        " deleted text(s) from Messages, then ask you to switch back. " +
-                        "New texts that arrive in between are saved. Picture messages are not received during that moment."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmPurge = false
-                    onPurge()
-                }) { Text("Continue") }
-            },
-            dismissButton = { TextButton(onClick = { confirmPurge = false }) { Text("Cancel") } }
-        )
-    }
-
     val pr = vm.purgeResult
     if (pr != null) {
         AlertDialog(
             onDismissRequest = { vm.clearPurgeResult() },
-            title = { Text(if (pr < 0) "Could not delete" else "Deleted from Messages") },
+            title = { Text(if (pr < 0) "Could not delete" else "Deleted") },
             text = {
                 Text(
                     if (pr < 0) {
-                        "Android did not let TextSort act as the default texting app, so nothing was removed from Messages."
+                        "Android did not allow TextSort to delete from your phone's messages."
                     } else {
-                        pr.toString() + " text(s) removed from Messages. Switch back now so your Messages app receives texts again."
+                        pr.toString() + " text(s) removed from your phone."
                     }
                 )
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.clearPurgeResult()
-                    onSwitchBack()
-                }) { Text("Switch back") }
-            },
-            dismissButton = { TextButton(onClick = { vm.clearPurgeResult() }) { Text("Later") } }
+            confirmButton = { TextButton(onClick = { vm.clearPurgeResult() }) { Text("OK") } }
         )
+    }
+}
+
+@Composable
+fun ConversationScreen(vm: MainViewModel, onMakeDefault: () -> Unit, onPickContact: () -> Unit) {
+    val t = vm.thread ?: return
+    val ctx = LocalContext.current
+    var draft by remember(t.address, t.isNew) { mutableStateOf(vm.composeBody) }
+    val listState = rememberLazyListState()
+
+    BackHandler { vm.closeThread() }
+
+    LaunchedEffect(vm.threadMsgs.size) {
+        if (vm.threadMsgs.isNotEmpty()) listState.scrollToItem(vm.threadMsgs.size - 1)
+    }
+
+    val recipient = if (t.isNew) vm.composeTo else t.address
+    val canSend = vm.isDefaultSms && draft.isNotBlank() && recipient.isNotBlank()
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = { vm.closeThread() }) { Text("Back") }
+            if (t.isNew) {
+                OutlinedTextField(
+                    value = vm.composeTo,
+                    onValueChange = { vm.setComposeTo(it) },
+                    singleLine = true,
+                    placeholder = { Text("To: phone number") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onPickContact) { Text("Contacts") }
+            } else {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        t.name ?: t.address,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (t.name != null) {
+                        Text(t.address, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
+        if (!vm.isDefaultSms) {
+            DefaultBanner(hidden = 0, onMakeDefault = onMakeDefault, onRestore = {})
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = listState,
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(vm.threadMsgs, key = { it.id }) { m -> Bubble(m) }
+        }
+
+        Row(
+            Modifier.fillMaxWidth().padding(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text("Message") },
+                maxLines = 5,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                enabled = canSend,
+                onClick = {
+                    vm.send(recipient, draft) { ok ->
+                        if (ok) {
+                            draft = ""
+                        } else {
+                            Toast.makeText(ctx, "Could not send that text.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            ) { Text("Send") }
+        }
+    }
+}
+
+@Composable
+fun Bubble(m: ConvMsg) {
+    val out = m.outgoing
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (out) Arrangement.End else Arrangement.Start
+    ) {
+        Column(
+            Modifier.widthIn(max = 280.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    if (out) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceVariant
+                )
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Text(m.body)
+            Text(
+                if (m.failed) "Failed to send · " + formatDate(m.date) else formatDate(m.date),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (m.failed) Color(0xFFFF5252) else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -500,47 +603,6 @@ fun MessageRow(
 }
 
 @Composable
-fun DetailDialog(
-    m: Msg,
-    onDismiss: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit,
-    onOpen: () -> Unit
-) {
-    val ctx = LocalContext.current
-    val code = if (m.category == Category.CODES) extractCode(m.body) else null
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-        title = { Text(m.name ?: m.address, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    m.category.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color(m.category.color)
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(m.body, style = MaterialTheme.typography.bodyMedium)
-                if (code != null) {
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = { copyCode(ctx, code) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Copy code " + code)
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = onMove) { Text("Move") }
-                    TextButton(onClick = onDelete) { Text("Delete") }
-                    TextButton(onClick = onOpen) { Text("Messages") }
-                }
-            }
-        }
-    )
-}
-
-@Composable
 fun MovePicker(count: Int, onDismiss: () -> Unit, onPick: (Category, Boolean) -> Unit) {
     var applyAll by remember { mutableStateOf(true) }
 
@@ -584,18 +646,6 @@ fun copyCode(ctx: Context, code: String) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("code", code))
     Toast.makeText(ctx, "Copied " + code, Toast.LENGTH_SHORT).show()
-}
-
-/** Opens this sender's thread in your messaging app, where texts can be truly deleted. */
-fun openThread(ctx: Context, address: String) {
-    try {
-        val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(address)))
-        val def = Telephony.Sms.getDefaultSmsPackage(ctx)
-        if (def != null && def != ctx.packageName) i.setPackage(def)
-        ctx.startActivity(i)
-    } catch (e: Exception) {
-        Toast.makeText(ctx, "No messaging app found", Toast.LENGTH_SHORT).show()
-    }
 }
 
 fun formatDate(ms: Long): String {

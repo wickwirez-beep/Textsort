@@ -7,9 +7,8 @@ import android.content.Intent
 import android.provider.Telephony
 
 /**
- * Only runs while TextSort is the default texting app (during "Delete from Messages").
- * The default app is responsible for saving incoming texts, so we save them to the phone's
- * SMS database here, then sort them. Nothing is lost during the switch.
+ * Runs when TextSort is the default texting app. The default app is responsible for saving incoming
+ * texts to the phone's SMS database, so we save, sort, and notify.
  */
 class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -45,6 +44,9 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         Thread {
             try {
                 SmsSync.syncNew(app)
+                for ((address, body) in bodies) {
+                    Notifier.show(app, address, SmsSync.contactName(app, address), body.toString())
+                }
             } finally {
                 pending.finish()
             }

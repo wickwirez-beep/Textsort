@@ -11,10 +11,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** The conversation currently open. [isNew] means a blank "To:" compose screen. */
+class ThreadTarget(val address: String, val name: String?, val isNew: Boolean)
+
 class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private val db = Db.get(app)
 
     var granted by mutableStateOf(SmsSync.canReadSms(app))
+        private set
+    var isDefaultSms by mutableStateOf(SmsSync.isDefaultSmsApp(app))
         private set
     var counts by mutableStateOf<Map<Category, Int>>(emptyMap())
         private set
@@ -35,11 +40,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
 
+    var thread by mutableStateOf<ThreadTarget?>(null)
+        private set
+    var threadMsgs by mutableStateOf<List<ConvMsg>>(emptyList())
+        private set
+    var composeTo by mutableStateOf("")
+        private set
+    var composeBody by mutableStateOf("")
+        private set
+
     private var refreshJob: Job? = null
 
-    /** Call on start/resume and after the permission dialog. Also catches up on any missed texts. */
+    /** Call on start/resume and after permission or default-app changes. Also catches up on missed texts. */
     fun permissionChanged() {
         granted = SmsSync.canReadSms(app)
+        isDefaultSms = SmsSync.isDefaultSmsApp(app)
         if (granted) sync() else refresh()
     }
 
@@ -55,13 +70,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    fun archive(ids: List<Long>, archived: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            db.archiveMessages(ids, archived)
-            loadNow()
-        }
-    }
-
     fun search(q: String) {
         query = q
         refresh()
@@ -74,6 +82,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 SmsSync.syncNew(app)
                 if (resort) SmsSync.resortAll(app)
+                // As the default texting app, anything hidden earlier is removed from the phone for real.
+                if (SmsSync.isDefaultSmsApp(app)) SmsSync.purgeDeleted(app)
             } finally {
                 withContext(Dispatchers.Main) { busy = false }
             }
@@ -93,19 +103,35 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun delete(ids: List<Long>) {
+    fun archive(ids: List<Long>, archived: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.deleteMessages(ids)
+            db.archiveMessages(ids, archived)
             loadNow()
         }
     }
 
-    /** Removes deleted texts from the phone's Messages. TextSort must already be the default texting app. */
+    /** Deletes texts. As the default texting app they are removed from the phone right away. */
+    fun delete(ids: List<Long>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteMessages(ids)
+            if (SmsSync.isDefaultSmsApp(app)) SmsSync.purgeDeleted(app)
+            loadNow()
+        }
+    }
+
+    fun restoreDeleted() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.restoreDeleted()
+            loadNow()
+        }
+    }
+
+    /** Removes hidden texts from the phone. Needs TextSort to be the default texting app. */
     fun purge() {
         viewModelScope.launch(Dispatchers.IO) {
             val n = SmsSync.purgeDeleted(app)
             loadNow()
-            withContext(Dispatchers.Main) { purgeResult = n }
+            if (n != 0) withContext(Dispatchers.Main) { purgeResult = n }
         }
     }
 
@@ -113,9 +139,52 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         purgeResult = null
     }
 
-    fun restoreDeleted() {
+    // ---- conversations ----
+
+    fun openThread(address: String, name: String?) {
+        composeBody = ""
+        thread = ThreadTarget(address, name ?: SmsSync.contactName(app, address), false)
+        threadMsgs = emptyList()
+        Notifier.cancel(app, address)
         viewModelScope.launch(Dispatchers.IO) {
-            db.restoreDeleted()
+            SmsSync.markThreadRead(app, address)
+            loadNow()
+        }
+    }
+
+    /** Opens the compose screen. A blank [address] shows the "To:" box. */
+    fun openCompose(address: String, body: String?) {
+        composeBody = body ?: ""
+        composeTo = address
+        threadMsgs = emptyList()
+        if (address.isBlank()) {
+            thread = ThreadTarget("", null, true)
+        } else {
+            thread = ThreadTarget(address, SmsSync.contactName(app, address), false)
+            refresh()
+        }
+    }
+
+    fun setComposeTo(v: String) {
+        composeTo = v
+    }
+
+    fun closeThread() {
+        thread = null
+        threadMsgs = emptyList()
+        composeBody = ""
+        refresh()
+    }
+
+    fun send(to: String, body: String, onDone: (Boolean) -> Unit) {
+        val address = to.trim()
+        val text = body.trim()
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = address.isNotEmpty() && text.isNotEmpty() && SmsSender.send(app, address, text)
+            withContext(Dispatchers.Main) {
+                if (ok) thread = ThreadTarget(address, thread?.name, false)
+                onDone(ok)
+            }
             loadNow()
         }
     }
@@ -127,14 +196,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val newCounts = db.counts()
         val newDeleted = db.deletedCount()
         val newArchived = db.archivedCount()
-        // Search looks through everything, archived included.
         val mode = if (q.isNotBlank()) 2 else if (showArchived) 1 else 0
         val list = db.messages(cat, q, mode)
+
+        val t = thread
+        val msgs = if (t != null && !t.isNew && t.address.isNotBlank()) {
+            ThreadRepo.load(app, t.address)
+        } else {
+            null
+        }
+
         withContext(Dispatchers.Main) {
             counts = newCounts
             deletedCount = newDeleted
             archivedCount = newArchived
             items = list
+            if (msgs != null) threadMsgs = msgs
         }
     }
 }

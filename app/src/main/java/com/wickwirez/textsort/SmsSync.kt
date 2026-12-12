@@ -26,6 +26,28 @@ object SmsSync {
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
+    fun isDefaultSmsApp(ctx: Context): Boolean =
+        Telephony.Sms.getDefaultSmsPackage(ctx) == ctx.packageName
+
+    fun contactName(ctx: Context, address: String): String? = lookupName(ctx.applicationContext, address)
+
+    /** Marks a conversation's unread texts as read (only possible as the default texting app). */
+    fun markThreadRead(ctx: Context, address: String) {
+        val app = ctx.applicationContext
+        if (!isDefaultSmsApp(app)) return
+        try {
+            val clause = ThreadRepo.addressClause(address)
+            val cv = ContentValues()
+            cv.put(Telephony.Sms.READ, 1)
+            cv.put(Telephony.Sms.SEEN, 1)
+            app.contentResolver.update(
+                Telephony.Sms.Inbox.CONTENT_URI, cv, clause.first + " AND read = 0", clause.second
+            )
+        } catch (e: Exception) {
+            // Not critical.
+        }
+    }
+
     private fun canReadContacts(ctx: Context): Boolean =
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
