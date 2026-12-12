@@ -26,8 +26,22 @@ object SmsSync {
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun isDefaultSmsApp(ctx: Context): Boolean =
-        Telephony.Sms.getDefaultSmsPackage(ctx) == ctx.packageName
+    fun isDefaultSmsApp(ctx: Context): Boolean {
+        try {
+            if (Telephony.Sms.getDefaultSmsPackage(ctx) == ctx.packageName) return true
+        } catch (e: Exception) {
+            // fall through to the role check
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                val rm = ctx.getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleHeld(android.app.role.RoleManager.ROLE_SMS)) return true
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+        return false
+    }
 
     fun contactName(ctx: Context, address: String): String? = lookupName(ctx.applicationContext, address)
 
